@@ -3,7 +3,7 @@
 F280039C (C2000) 电机速度闭环控制
 
 ## 硬件
-- MCU: TMS320F280039C (100MHz, C28x DSP)
+- MCU: TMS320F280039C (120MHz, C28x DSP)
 - 工具链: TI v22.6.2.LTS
 - 调试: XDS110 USB Debug Probe
 
