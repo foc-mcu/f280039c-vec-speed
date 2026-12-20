@@ -1,0 +1,21 @@
+本项目说明
+==========
+
+本仓库基于 TI（德州仪器）TMS320F280039C 官方例程修改而来。
+
+第三方代码声明
+--------------
+device/driverlib/ 目录为 TI DriverLib 库文件，
+版权归 Texas Instruments Incorporated 所有，
+采用 BSD-3-Clause 许可证，详见各源文件头部声明。
+
+自研代码
+--------
+除上述第三方库外，其余代码（包括 eqep_ex2_pos_speed.c、
+eqep_ex2_calculation.c 等）为本项目自行编写，
+采用 MIT 许可证，详见 LICENSE 文件。
+
+硬件平台
+--------
+TMS320F280039C（TI C2000 系列 DSP）
+开发环境：CCS Theia
