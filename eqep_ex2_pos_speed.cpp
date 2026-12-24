@@ -118,6 +118,8 @@ extern "C"{
 
 #include <math.h>
 #include "pi.hpp"
+#include "svpwm.hpp"
+#include "Encoder.hpp"
 //
 // Defines
 //
@@ -149,45 +151,28 @@ extern "C"{
 //
 // Function Prototypes
 //
-    void initEPWM(void);
-    __interrupt void epwmISR(void);
-    void SCI_Send(uint16_t val);
+void initEPWM(void);
+__interrupt void epwmISR(void);
+void SCI_Send(uint16_t val);
 
 //
 // Globals
 //
-PosSpeed_Object posSpeed =
-{
-    0, 0, 0, 0,     // Initialize outputs to zero
-    MECH_SCALER,    // mechScaler
-    POLE_PAIRS,     // polePairs
-    CAL_ANGLE,      // calAngle
-    SPEED_SCALER,   // speedScaler
-    0,              // Initialize output to zero
-    BASE_RPM,       // baseRPM
-    0, 0, 0, 0      // Initialize outputs to zero
-};
-uint16_t interruptCount = 0;
-uint32_t count =0;  // counter to check measurement gets saturated
-uint32_t pass=0, fail =0; // Pass or fail indicator
+float base=PRD_VAL/2.0f;
+Svpwm svpwm((float)PRD_VAL,base);
 uint8_t en_flag=0;
 float vf_k=0.04f;
-float target_freq=200.0f/60.0f*POLE_PAIRS;
+float target_freq=250.0f/60.0f*POLE_PAIRS;
 float amp;
 static volatile float theta = 0.0f;
-float alpha,beta=0.0f;
 const float SVPWM_LIMIT = 0.5f;
-float target_rpm=200.0f;
-float target_speed=(float)ENCODER_CPR*200.0f/60.0f;
+float target_rpm=250.0f;
 float current_freq=0.0f;
 float speed_flt=0.0f;
 int32_t last_pos=0;
 uint16_t decim_cnt=0;
 SpeedPI speed_pi;
-float base=PRD_VAL/2.0f;
 char tx_buf[BUFFER_SIZE];
-uint16_t static cmpa,cmpb,cmpc;
-float fa,fb,fc;
 typedef enum {
     STATE_ALIGN=0,
     STATE_AUTO_ZERO,
@@ -198,6 +183,8 @@ uint32_t state_timer=0;
 float offset;
 float align_pos;
 float freq_adj;
+Encoder myEncoder(EQEP1_BASE,4096,0.0001f);
+int32_t dp_debug=0.0f;
 //
 // Main
 //
@@ -238,33 +225,26 @@ void main(void)
     // They will be used to simulate incoming eQEP Phase A, Phase B, and Index
     // signals respectively.
     //
-    GPIO_setPinConfig(GPIO_0_EPWM1_A);
-    GPIO_setPadConfig(0, GPIO_PIN_TYPE_STD);
-
-    GPIO_setPinConfig(GPIO_1_EPWM1_B);
-    GPIO_setPadConfig(1, GPIO_PIN_TYPE_STD);
     EPWM_setCountModeAfterSync(myEPWM0_BASE, EPWM_COUNT_MODE_UP_AFTER_SYNC);
     EPWM_setCountModeAfterSync(myEPWM1_BASE, EPWM_COUNT_MODE_UP_AFTER_SYNC);
     EPWM_setCountModeAfterSync(myEPWM2_BASE, EPWM_COUNT_MODE_UP_AFTER_SYNC);
-    GPIO_writePin(4,1);
+    
     //
     // Interrupts that are used in this example are re-mapped to ISR functions
     // found within this file.
     //
-    Interrupt_register(INT_EPWM1, &epwmISR);
-    //Interrupt_register(INT_myEPWM0,&INT_myEPWM0_ISR);
+    Interrupt_register(INT_myEPWM0,&INT_myEPWM0_ISR);
     //
     // Setup ePWM1 to generate a 5 kHz signal to be an input to the eQEP
     //
-    initEPWM();
     SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_TBCLKSYNC);
     //
     // Enable interrupts required for this example
     //
-    Interrupt_enable(INT_EPWM1);
     Interrupt_enable(INT_myEPWM0);
     myEQEP0_init();
-    EQEP_enableModule(myEQEP0_BASE);
+    myEncoder.init();
+    GPIO_writePin(4,1);
 
     //
     // Enable Global Interrupt (INTM) and realtime interrupt (DBGM)
@@ -291,11 +271,11 @@ void main(void)
             virt+=2.0f*PI;
         }
         uint16_t virtual_angle=(uint16_t)((virt/(2.0f*PI))*4096.0f);
-        SCI_Send((uint16_t)speed_flt);
+        SCI_Send((uint16_t)(int16_t)(speed_flt*10));
         SCI_writeCharBlockingFIFO(mySCI0_BASE,(uint16_t)',');
-        SCI_Send((uint16_t)current_freq);
+        SCI_Send((uint16_t)(int16_t)(freq_adj*1000));
         SCI_writeCharBlockingNonFIFO(mySCI0_BASE,(uint16_t)',');
-        SCI_Send((uint16_t)target_speed);
+        SCI_Send((uint16_t)(int16_t)(current_freq*10));
         SCI_writeCharBlockingNonFIFO(mySCI0_BASE,(uint16_t)'\n');
         DEVICE_DELAY_US(1000);
     }
@@ -303,141 +283,9 @@ void main(void)
 
 }
 
-//
-// Function to configure ePWM1 to generate a 5 kHz signal.
-//
-void initEPWM(void)
-{
-    //
-    // Disable the ePWM time base clock before configuring the module
-    //
-    SysCtl_disablePeripheral(SYSCTL_PERIPH_CLK_TBCLKSYNC);
-
-    //
-    // Set phase shift to 0 and clear the time base counter
-    //
-    EPWM_setPhaseShift(EPWM1_BASE, 0);
-    EPWM_setTimeBaseCounter(EPWM1_BASE, 0);
-
-    //
-    // Disable the shadow load; the load will be immediate instead
-    //
-    EPWM_disableCounterCompareShadowLoadMode(EPWM1_BASE,
-                                             EPWM_COUNTER_COMPARE_A);
-    EPWM_disableCounterCompareShadowLoadMode(EPWM1_BASE,
-                                             EPWM_COUNTER_COMPARE_B);
-    //
-    // Set the compare A value to half the period value, compare B to 0
-    //
-    EPWM_setCounterCompareValue(EPWM1_BASE, EPWM_COUNTER_COMPARE_A, PRD_VAL/2);
-    EPWM_setCounterCompareValue(EPWM1_BASE, EPWM_COUNTER_COMPARE_B, 0);
-
-    //
-    // Set action qualifier behavior on compare A events
-    // - EPWM1A --> 1 when CTR = CMPA and increasing
-    // - EPWM1A --> 0 when CTR = CMPA and decreasing
-    //
-    EPWM_setActionQualifierAction(EPWM1_BASE, EPWM_AQ_OUTPUT_A,
-                                  EPWM_AQ_OUTPUT_HIGH,
-                                  EPWM_AQ_OUTPUT_ON_TIMEBASE_UP_CMPA);
-    EPWM_setActionQualifierAction(EPWM1_BASE, EPWM_AQ_OUTPUT_A,
-                                  EPWM_AQ_OUTPUT_LOW,
-                                  EPWM_AQ_OUTPUT_ON_TIMEBASE_DOWN_CMPA);
-
-    //
-    // Set action qualifier behavior on compare B events
-    // - EPWM1B --> 1 when CTR = PRD and increasing
-    // - EPWM1B --> 0 when CTR = 0 and decreasing
-    //
-    EPWM_setActionQualifierAction(EPWM1_BASE, EPWM_AQ_OUTPUT_B,
-                                  EPWM_AQ_OUTPUT_HIGH,
-                                  EPWM_AQ_OUTPUT_ON_TIMEBASE_PERIOD);
-    EPWM_setActionQualifierAction(EPWM1_BASE, EPWM_AQ_OUTPUT_B,
-                                  EPWM_AQ_OUTPUT_LOW,
-                                  EPWM_AQ_OUTPUT_ON_TIMEBASE_ZERO);
-
-    //
-    // Enable interrupt when the counter is equal to PRD
-    //
-    //EPWM_setInterruptSource(EPWM1_BASE, EPWM_INT_TBCTR_PERIOD);
-    //EPWM_enableInterrupt(EPWM1_BASE);
-
-    //
-    // Interrupt on first event
-    //
-    //EPWM_setInterruptEventCount(EPWM1_BASE, 1);
-
-    //
-    // Set the time base clock prescaler to /1
-    //
-    EPWM_setClockPrescaler(EPWM1_BASE, EPWM_CLOCK_DIVIDER_1,
-                           EPWM_HSCLOCK_DIVIDER_1);
-
-    //
-    // Set the period value; don't shadow the register
-    //
-    EPWM_setPeriodLoadMode(EPWM1_BASE, EPWM_PERIOD_DIRECT_LOAD);
-    EPWM_setTimeBasePeriod(EPWM1_BASE, PRD_VAL);
-
-    //
-    // Put the time base counter into up-down count mode
-    //
-    EPWM_setTimeBaseCounterMode(EPWM1_BASE, EPWM_COUNTER_MODE_UP_DOWN);
-
-    //
-    // Sync the ePWM time base clock
-    //
-    SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_TBCLKSYNC);
-}
-
-//
-// ePWM1 ISR--interrupts once every 4 QCLK counts (one period)
-//
 __interrupt void epwmISR(void)
 {
-    uint16_t i;
-
-    //
-    // Position speed and measurement
-    //
-    PosSpeed_calculate(&posSpeed, &count);
-
-    //
-    // Comparing the eQEP measured frequency with the ePWM frequency
-    // After count becomes 3 , eQEP measurement gets saturated and if
-    // measure speed is 5 more or less than input speed then pass = 1
-    //
-    if (count >= 2){
-        if (((posSpeed.speedRPMFR - 300) < 5) &&
-             ((posSpeed.speedRPMFR - 300) > -5))
-        {
-            pass = 1; fail = 0;
-        }
-        else {
-            fail = 1; pass = 0;
-        }
-       }
-
-    //
-    // Control loop for position control and speed control
-    //
-    interruptCount++;
-    if(interruptCount == 1000)
-    {
-        //
-        // Pulse index signal (1 pulse/rev)
-        //
-        GPIO_writePin(2, 1);
-        for(i = 0; i < 700; i++)
-        {
-            ;
-        }
-        GPIO_writePin(2, 0);
-    }
-
-    //
-    // Clear interrupt flag and issue ACK
-    //
+    
     EPWM_clearEventTriggerInterruptFlag(EPWM1_BASE);
     Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP3);
 }
@@ -463,60 +311,32 @@ __interrupt void INT_myEPWM0_ISR(void)
             if (++decim_cnt>=SPEED_DECIM) {
             decim_cnt=0;
             int32_t dp=(int32_t)pos-last_pos;
+            dp_debug=dp;
             if (dp>ENCODER_CPR/2) {
                 dp-=ENCODER_CPR;
             }
             if (dp<-ENCODER_CPR/2) {
                 dp+=ENCODER_CPR;
             }
-            float speed=(float)dp/SPEED_TS;
+            float speed=(float)dp/ENCODER_CPR/SPEED_TS*60.0f;
             speed_flt=speed_flt*0.8f+speed*0.2f;
             last_pos=(int32_t)pos;
-            float freq_adj=speed_pi.Update(target_speed,speed_flt);
+            float freq_adj=speed_pi.Update(target_rpm,speed_flt);
             current_freq=target_freq+freq_adj;
             if(current_freq>50.0f)current_freq=50.0f;
             if(current_freq<-50.0f)current_freq=-50.0f;
             }
-            theta+=2.0f*PI*current_freq*0.00016665f;
-            while(theta>=2.0f*PI)theta-=2.0*PI;
-            while(theta<0.0f)theta+=2.0f*PI;
             amp=vf_k*current_freq+0.1f;
             if(amp>0.95f)amp=0.95f;
             if(amp<0.0f)amp=0.0f;
-    }   
-    const float K=(float)PRD_VAL/sqrtf(3.0f);
-    alpha =amp*cosf(theta);
-    beta  = amp*sinf(theta);
-    float tri=(amp/6.0f)*cosf(3.0f*theta);
-    float va=amp*cosf(theta)+tri;
-    float vb=amp*cosf(theta-2.0f*PI/3.0f)+tri;
-    float vc=amp*cosf(theta+2.0f*PI/3.0f)+tri;
-    float scale=((float)PRD_VAL/2.0f);
-    fa=base+scale*va;
-    fb=base+scale*vb;
-    fc=base+scale*vc;
-    if(fa!=fa) fa=base;
-    if(fb!=fb) fb=base;
-    if(fc!=fc) fc=base;
-    if(fa>(float)PRD_VAL) fa=(float)PRD_VAL;
-    if(fa<0.0f)fa=0.0f;
-    if(fb>(float)PRD_VAL) fb=(float)PRD_VAL;
-    if(fb<0.0f)fb=0.0f;
-    if(fc>(float)PRD_VAL) fc=(float)PRD_VAL;
-    if(fc<0.0f)fc=0.0f;
-    cmpa=(uint16_t)fa;
-    cmpb=(uint16_t)fb;
-    cmpc=(uint16_t)fc;
-
-
-    //限幅
-    if(cmpa> PRD_VAL) cmpa= PRD_VAL;
-    if(cmpb> PRD_VAL) cmpb= PRD_VAL;
-    if(cmpc > PRD_VAL) cmpc = PRD_VAL;
-
-    EPWM_setCounterCompareValue(myEPWM0_BASE,EPWM_COUNTER_COMPARE_A, cmpa);
-    EPWM_setCounterCompareValue(myEPWM1_BASE,EPWM_COUNTER_COMPARE_A, cmpb);
-    EPWM_setCounterCompareValue(myEPWM2_BASE,EPWM_COUNTER_COMPARE_A, cmpc);
+        }
+    theta+=2.0f*PI*current_freq*0.00016665f;
+    while(theta>=2.0f*PI)theta-=2.0*PI;
+    while(theta<0.0f)theta+=2.0f*PI;   
+    Svpwm::Duty duty=svpwm.compute(amp,theta);
+    EPWM_setCounterCompareValue(myEPWM0_BASE,EPWM_COUNTER_COMPARE_A, duty.a);
+    EPWM_setCounterCompareValue(myEPWM1_BASE,EPWM_COUNTER_COMPARE_A, duty.b);
+    EPWM_setCounterCompareValue(myEPWM2_BASE,EPWM_COUNTER_COMPARE_A, duty.c);
 
     EPWM_clearEventTriggerInterruptFlag(myEPWM0_BASE);
     Interrupt_clearACKGroup(INT_myEPWM0_INTERRUPT_ACK_GROUP);
@@ -536,5 +356,4 @@ void SCI_Send(uint16_t val){
     }
 
 }
-
 
